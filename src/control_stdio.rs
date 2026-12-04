@@ -21,6 +21,8 @@ const BRIDGE_DOM_HIT_TEST: u32 = 2 << 28;
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 const COMMAND_BUDGET: u64 = 100_000;
+// memory.read answers at most this many bytes: sixteen 4 KiB pages.
+const MEMORY_READ_MAX: u32 = 64 * 1024;
 
 #[derive(Deserialize)]
 struct Request {
@@ -161,15 +163,37 @@ fn trace_read(machine: &Machine, params: &Value) -> Result<Value, MethodError> {
     Ok(machine.read_trace(since).unwrap_or(Value::Null))
 }
 
+// memory.read: `length` bytes of physical RAM from `address`, in hex. The
+// guest does not run for it and nothing in the machine changes: no MMU walk,
+// no accessed bits, no device register read.
+fn memory_read(machine: &Machine, params: &Value) -> Result<Value, MethodError> {
+    let address = u32_param(params, "address")?;
+    let length = u32_param(params, "length")?;
+    if length == 0 || length > MEMORY_READ_MAX {
+        return Err(("invalid_params", format!("length must be 1 to {MEMORY_READ_MAX}"), params.clone()));
+    }
+    let bytes = machine.read_physical(address, length as usize).ok_or_else(|| {
+        ("out_of_range", format!("{address:#x} + {length} bytes is not all RAM"), params.clone())
+    })?;
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        hex.push(DIGITS[(byte >> 4) as usize] as char);
+        hex.push(DIGITS[(byte & 15) as usize] as char);
+    }
+    Ok(json!({"address": address, "length": length, "hex": hex}))
+}
+
 fn handle(machine: &mut Machine, request: Request) {
     // The guest runs while a request is served; a trace shows where each began.
-    if !request.method.starts_with("trace.") {
+    // A memory read runs nothing, so it is no such place.
+    if !request.method.starts_with("trace.") && request.method != "memory.read" {
         machine.trace_request(&request.method);
     }
     let result = match request.method.as_str() {
         "session.hello" => Ok(json!({
             "protocol": 2,
-            "capabilities": ["dom.snapshot", "dom.hit_test", "input.pointer.sequence", "input.key.type", "input.key.press", "screen.screenshot", "screen.next_frame", "profile.reset", "profile.write", "trace.start", "trace.stop", "trace.write", "trace.read"]
+            "capabilities": ["dom.snapshot", "dom.hit_test", "input.pointer.sequence", "input.key.type", "input.key.press", "screen.screenshot", "screen.next_frame", "memory.read", "profile.reset", "profile.write", "trace.start", "trace.stop", "trace.write", "trace.read"]
         })),
         "os.ready" => wait_for_dom(machine).and_then(|_| quiesce(machine)).map(|_| json!({"ready": true})),
         "dom.snapshot" => dom_snapshot(machine),
@@ -183,6 +207,7 @@ fn handle(machine: &mut Machine, request: Request) {
         // does after the key: a client waiting for a change to reach the
         // screen, without a DOM snapshot's work in the guest.
         "screen.next_frame" => settle(machine).map(|()| json!({"frame": machine.swap_count()})),
+        "memory.read" => memory_read(machine, &request.params),
         "timeline.start" => {
             machine.start_timeline();
             Ok(json!({}))

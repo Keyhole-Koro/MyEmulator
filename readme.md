@@ -170,6 +170,14 @@ presents another frame, or 5 s pass, as an input does) and `timeline.start` /
 `timeline.write` (see `src/control_stdio.rs`). DOM snapshots cross a dedicated automation MMIO
 bridge; they do not type a command into the OS shell or parse serial markers.
 
+`memory.read {"address", "length"}` returns `length` bytes (1 to 65536) of
+physical RAM from `address` as `"hex"`. The guest does not run for it and
+nothing changes: no MMU walk, no accessed or dirty bit, no device register,
+no mark in a trace. A range that is not all RAM (MMIO, VRAM, past 512 MB) is
+refused with `out_of_range`. A client reads page tables with it: read the
+kernel's variables at the addresses its `.map` gives, then the directories and
+tables they point at.
+
 With `--profile` (and `--profile-thread-var`, so it follows threads) a client
 can also record what ran, in order. `trace.start` takes `watch`, a list of
 function entry PCs, each a number or `{"pc", "space"}` for one address space,

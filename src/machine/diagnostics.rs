@@ -325,6 +325,12 @@ impl Machine {
         (display.cursor_x, display.cursor_y, display.cursor_visible, display.cursor_shape)
     }
 
+    /// `length` bytes of physical RAM from `address`, as the guest left them:
+    /// no MMU, no MMIO, nothing changes. None unless all of it is RAM.
+    pub fn read_physical(&self, address: u32, length: usize) -> Option<&[u8]> {
+        self.memory.ram.read(address, length)
+    }
+
     pub fn set_trace_log<P: AsRef<Path>>(&mut self, path: P) -> Result<(), String> {
         let path_ref = path.as_ref();
         self.execution.trace_log = Some(
