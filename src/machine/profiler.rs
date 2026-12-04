@@ -5,7 +5,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::constants::IRQ_CAUSE_SYSCALL;
+use crate::constants::{DISPLAY_WIDTH, IRQ_CAUSE_SYSCALL};
 use crate::instruction::mnemonic;
 
 use super::trace::{EventLog, IrqInfo, SpaceText, ThreadStack, TraceKind, TraceOptions};
@@ -153,6 +153,33 @@ impl Machine {
             profiler.log_request(method, space);
         }
         self.stamp_trace();
+    }
+
+    // The guest presented a frame: log it, with the picture of the screen the
+    // trace keeps. Stamped after the instruction, as a call is.
+    pub(super) fn trace_swap(&mut self) {
+        let recording = self
+            .execution
+            .profiler
+            .as_ref()
+            .and_then(|p| p.trace.as_ref())
+            .is_some_and(EventLog::recording);
+        if !recording {
+            return;
+        }
+        let space = self.profile_space();
+        if let Some(profiler) = self.execution.profiler.as_mut() {
+            profiler.log_swap(space, &self.devices.display.front, DISPLAY_WIDTH);
+        }
+    }
+
+    // Write the pictures the trace kept to `dir`: how many there were.
+    pub fn write_trace_frames<P: AsRef<Path>>(&self, dir: P) -> Result<usize, String> {
+        let profiler = self.execution.profiler.as_ref().ok_or("no profiler")?;
+        let log = profiler.trace.as_ref().ok_or("no trace was started")?;
+        log.write_frames(dir.as_ref()).map_err(|e| {
+            format!("Unable to write frames to {}: {}", dir.as_ref().display(), e)
+        })
     }
 
     // Write the whole trace to `path`: (events, cut short by the limit).
@@ -546,6 +573,13 @@ impl Profiler {
         if let Some(log) = self.trace.as_mut() {
             let method = method.to_string();
             log.push(thread, space, 0, TraceKind::Request { method });
+        }
+    }
+
+    pub fn log_swap(&mut self, space: u32, screen: &[u32], screen_width: usize) {
+        let thread = self.current_thread;
+        if let Some(log) = self.trace.as_mut() {
+            log.push_swap(thread, space, screen, screen_width);
         }
     }
 

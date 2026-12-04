@@ -14,7 +14,7 @@ use crate::constants::{
     KEY_ENTER, KEY_ESCAPE, KEY_HOME, KEY_LEFT, KEY_PAGE_DOWN, KEY_PAGE_UP, KEY_RIGHT,
     KEY_SPACE, KEY_TAB, KEY_UP, MOUSE_BUTTON_LEFT, MOUSE_BUTTON_MIDDLE, MOUSE_BUTTON_RIGHT,
 };
-use crate::machine::{Machine, TraceOptions};
+use crate::machine::{FrameRect, Machine, TraceOptions};
 
 const BRIDGE_DOM_SNAPSHOT: u32 = 1;
 const BRIDGE_DOM_HIT_TEST: u32 = 2 << 28;
@@ -108,6 +108,14 @@ fn trace_start(machine: &mut Machine, params: &Value) -> Result<Value, MethodErr
     }
     options.all = bool_param(params, "all", false)?;
     options.interrupts = bool_param(params, "interrupts", true)?;
+    if let Some(frames) = params.get("frames").filter(|value| !value.is_null()) {
+        options.frames = Some(FrameRect {
+            x: u32_param(frames, "x")? as usize,
+            y: u32_param(frames, "y")? as usize,
+            width: u32_param(frames, "width")? as usize,
+            height: u32_param(frames, "height")? as usize,
+        });
+    }
     if let Some(limit) = params.get("limit").filter(|value| !value.is_null()) {
         options.limit = limit.as_u64().map(|n| n as usize)
             .ok_or_else(|| ("invalid_params", "limit must be an unsigned integer".to_string(), limit.clone()))?;
@@ -131,7 +139,15 @@ fn trace_write(machine: &Machine, params: &Value) -> Result<Value, MethodError> 
     let (events, truncated) = machine
         .write_trace(path)
         .map_err(|message| ("trace_failed", message, Value::Null))?;
-    Ok(json!({"path": path, "events": events, "truncated": truncated}))
+    let mut reply = json!({"path": path, "events": events, "truncated": truncated});
+    // "frames": a directory for the pictures the trace kept at each swap.
+    if let Some(dir) = params.get("frames").and_then(Value::as_str) {
+        let frames = machine
+            .write_trace_frames(dir)
+            .map_err(|message| ("trace_failed", message, Value::Null))?;
+        reply["frames"] = json!(frames);
+    }
+    Ok(reply)
 }
 
 // trace.read: the log itself, from event "since" on (default 0), so a client
@@ -153,7 +169,7 @@ fn handle(machine: &mut Machine, request: Request) {
     let result = match request.method.as_str() {
         "session.hello" => Ok(json!({
             "protocol": 2,
-            "capabilities": ["dom.snapshot", "dom.hit_test", "input.pointer.sequence", "input.key.type", "input.key.press", "screen.screenshot", "profile.reset", "profile.write", "trace.start", "trace.stop", "trace.write", "trace.read"]
+            "capabilities": ["dom.snapshot", "dom.hit_test", "input.pointer.sequence", "input.key.type", "input.key.press", "screen.screenshot", "screen.next_frame", "profile.reset", "profile.write", "trace.start", "trace.stop", "trace.write", "trace.read"]
         })),
         "os.ready" => wait_for_dom(machine).and_then(|_| quiesce(machine)).map(|_| json!({"ready": true})),
         "dom.snapshot" => dom_snapshot(machine),
@@ -163,6 +179,10 @@ fn handle(machine: &mut Machine, request: Request) {
         "input.key.press" => key_press(machine, &request.params),
         "screen.screenshot" => screenshot(machine, &request.params),
         "screen.cursor" => cursor(machine),
+        // Runs the guest until it presents another frame, as input.key.type
+        // does after the key: a client waiting for a change to reach the
+        // screen, without a DOM snapshot's work in the guest.
+        "screen.next_frame" => settle(machine).map(|()| json!({"frame": machine.swap_count()})),
         "timeline.start" => {
             machine.start_timeline();
             Ok(json!({}))

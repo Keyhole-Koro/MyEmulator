@@ -39,7 +39,7 @@ use guest_memory::GuestMemory;
 use interrupt_controller::InterruptController;
 use profiler::Profiler;
 use ssd::SsdDevice;
-pub use trace::TraceOptions;
+pub use trace::{FrameRect, TraceOptions};
 
 #[derive(Clone, Copy, Default)]
 pub struct DebugOptions {

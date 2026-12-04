@@ -1,14 +1,17 @@
 //! An ordered log of what ran, for replaying one stretch of a running system:
 //! entries to and exits from watched functions, interrupts with their cause,
-//! the returns from them, thread switches, and the control requests that let
-//! the guest run. The profiler feeds it from its call stacks, so a trace sees
-//! exactly the calls and returns the profile does.
+//! the returns from them, thread switches, the frames the guest presented, and
+//! the control requests that let the guest run. The profiler feeds it from its
+//! call stacks, so a trace sees exactly the calls and returns the profile does.
+//! Asked to, it also keeps a part of the screen as each frame showed it.
 //!
 //! An event is stamped with the instructions retired so far, which orders
 //! events exactly, and with the timer's clock (ticks << 8 plus how far the
 //! current tick has got), the unit the kernel charges CPU time in.
 use std::collections::HashSet;
-use std::io::Write;
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::Path;
 
 use serde_json::{json, Value};
 
@@ -25,6 +28,53 @@ pub struct TraceOptions {
     pub interrupts: bool,
     /// The most events kept. The log stops there and says it was cut short.
     pub limit: usize,
+    /// The part of the screen to keep a picture of at each swap, if any.
+    pub frames: Option<FrameRect>,
+}
+
+/// A rectangle of the screen in pixels, from its top-left corner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameRect {
+    pub x: usize,
+    pub y: usize,
+    pub width: usize,
+    pub height: usize,
+}
+
+/// The most pictures a trace keeps. A swap after that is logged without one.
+pub const MAX_FRAMES: usize = 64;
+
+/// The part of the screen a trace kept at one swap, `width` pixels a row.
+pub struct Frame {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<u32>,
+}
+
+impl Frame {
+    /// `rect` of `screen`, which is `screen_width` pixels a row; the part of
+    /// `rect` past the screen's edges is left out.
+    pub fn crop(screen: &[u32], screen_width: usize, rect: FrameRect) -> Self {
+        let rows = screen.len().checked_div(screen_width).unwrap_or(0);
+        let (left, right) = (
+            rect.x.min(screen_width),
+            rect.x.saturating_add(rect.width).min(screen_width),
+        );
+        let (top, bottom) = (
+            rect.y.min(rows),
+            rect.y.saturating_add(rect.height).min(rows),
+        );
+        let mut pixels = Vec::with_capacity((right - left) * (bottom - top));
+        for row in top..bottom {
+            let start = row * screen_width;
+            pixels.extend_from_slice(&screen[start + left..start + right]);
+        }
+        Self {
+            width: right - left,
+            height: bottom - top,
+            pixels,
+        }
+    }
 }
 
 impl Default for TraceOptions {
@@ -35,6 +85,7 @@ impl Default for TraceOptions {
             all: false,
             interrupts: true,
             limit: 1_000_000,
+            frames: None,
         }
     }
 }
@@ -72,6 +123,9 @@ pub enum TraceKind {
     Switch { from: u32 },
     /// A control request started, and with it the guest ran again.
     Request { method: String },
+    /// The guest presented a frame (DISPLAY_SWAP). `frame` numbers the picture
+    /// the log kept of it, when it keeps them.
+    Swap { frame: Option<usize> },
 }
 
 #[derive(Clone, Debug)]
@@ -109,6 +163,7 @@ pub struct EventLog {
     truncated: bool,
     started: (u64, u32),
     stacks: Vec<ThreadStack>,
+    frames: Vec<Frame>,
 }
 
 impl EventLog {
@@ -121,6 +176,7 @@ impl EventLog {
             truncated: false,
             started: (0, 0),
             stacks,
+            frames: Vec::new(),
         }
     }
 
@@ -168,6 +224,45 @@ impl EventLog {
             kind,
         });
         true
+    }
+
+    /// Appends a swap, with a picture of the part of `screen` (`screen_width`
+    /// pixels a row) the options name, while fewer than MAX_FRAMES are kept.
+    pub fn push_swap(
+        &mut self,
+        thread: u32,
+        space: u32,
+        screen: &[u32],
+        screen_width: usize,
+    ) -> bool {
+        let frame = match self.options.frames {
+            Some(rect) if self.recording && self.frames.len() < MAX_FRAMES => {
+                self.frames.push(Frame::crop(screen, screen_width, rect));
+                Some(self.frames.len() - 1)
+            }
+            _ => None,
+        };
+        let logged = self.push(thread, space, 0, TraceKind::Swap { frame });
+        if !logged && frame.is_some() {
+            self.frames.pop();
+        }
+        logged
+    }
+
+    #[cfg(test)]
+    pub fn frames(&self) -> &[Frame] {
+        &self.frames
+    }
+
+    /// Writes each kept picture to `dir` as frame-<n>.png: how many it wrote.
+    pub fn write_frames(&self, dir: &Path) -> std::io::Result<usize> {
+        std::fs::create_dir_all(dir)?;
+        for (n, frame) in self.frames.iter().enumerate() {
+            let mut out = BufWriter::new(File::create(dir.join(format!("frame-{n}.png")))?);
+            super::png::write_png(&mut out, &frame.pixels, frame.width, frame.height)?;
+            out.flush()?;
+        }
+        Ok(self.frames.len())
     }
 
     pub fn unstamped(&self) -> bool {
@@ -223,6 +318,9 @@ impl EventLog {
                     "all": options.all,
                     "interrupts": options.interrupts,
                     "limit": options.limit,
+                    "frames": options.frames.map(|rect| json!({
+                        "x": rect.x, "y": rect.y, "width": rect.width, "height": rect.height,
+                    })),
                 }),
             ),
             (
@@ -280,10 +378,10 @@ fn event_value(event: &TraceEvent) -> Value {
         "space": event.space,
     });
     let fields = value.as_object_mut().expect("an object");
-    // A switch or a request happens at no function.
+    // A switch, a request or a swap happens at no function.
     if !matches!(
         event.kind,
-        TraceKind::Switch { .. } | TraceKind::Request { .. }
+        TraceKind::Switch { .. } | TraceKind::Request { .. } | TraceKind::Swap { .. }
     ) {
         fields.insert("pc".to_string(), json!(event.pc));
     }
@@ -318,6 +416,12 @@ fn event_value(event: &TraceEvent) -> Value {
             fields.insert("method".to_string(), json!(method));
             "request"
         }
+        TraceKind::Swap { frame } => {
+            if let Some(frame) = frame {
+                fields.insert("frame".to_string(), json!(frame));
+            }
+            "swap"
+        }
     };
     fields.insert("kind".to_string(), json!(kind));
     value
@@ -343,4 +447,96 @@ fn space_value(space: &SpaceText) -> Value {
         .map(|b| format!("{b:02x}"))
         .collect();
     json!({"space": space.space, "text_base": space.text_base, "text_sample": sample})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A 4x3 screen whose pixel at (x, y) is 10 * y + x.
+    fn screen() -> Vec<u32> {
+        (0..3)
+            .flat_map(|y| (0..4).map(move |x| 10 * y + x))
+            .collect()
+    }
+
+    #[test]
+    fn a_frame_is_the_rectangle_cut_at_the_screen_edges() {
+        let inside = Frame::crop(
+            &screen(),
+            4,
+            FrameRect {
+                x: 1,
+                y: 1,
+                width: 2,
+                height: 2,
+            },
+        );
+        assert_eq!((inside.width, inside.height), (2, 2));
+        assert_eq!(inside.pixels, vec![11, 12, 21, 22]);
+        let past = Frame::crop(
+            &screen(),
+            4,
+            FrameRect {
+                x: 3,
+                y: 2,
+                width: 5,
+                height: 5,
+            },
+        );
+        assert_eq!((past.width, past.height, past.pixels), (1, 1, vec![23]));
+        let outside = Frame::crop(
+            &screen(),
+            4,
+            FrameRect {
+                x: 9,
+                y: 0,
+                width: 2,
+                height: 2,
+            },
+        );
+        assert_eq!((outside.width, outside.height), (0, 2));
+        assert!(outside.pixels.is_empty());
+    }
+
+    #[test]
+    fn a_swap_keeps_a_picture_only_when_asked_and_only_so_many() {
+        let mut plain = EventLog::new(TraceOptions::default(), Vec::new());
+        assert!(plain.push_swap(0, 0, &screen(), 4));
+        assert_eq!(plain.events()[0].kind, TraceKind::Swap { frame: None });
+        assert!(plain.frames().is_empty());
+
+        let rect = FrameRect {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        };
+        let options = TraceOptions {
+            frames: Some(rect),
+            ..TraceOptions::default()
+        };
+        let mut log = EventLog::new(options, Vec::new());
+        for _ in 0..MAX_FRAMES + 1 {
+            assert!(log.push_swap(0, 0, &screen(), 4));
+        }
+        assert_eq!(log.frames().len(), MAX_FRAMES);
+        assert_eq!(log.events()[0].kind, TraceKind::Swap { frame: Some(0) });
+        assert_eq!(
+            log.events()[MAX_FRAMES].kind,
+            TraceKind::Swap { frame: None }
+        );
+
+        // A swap the full log drops keeps no picture either.
+        let options = TraceOptions {
+            frames: Some(rect),
+            limit: 1,
+            ..TraceOptions::default()
+        };
+        let mut full = EventLog::new(options, Vec::new());
+        assert!(full.push_swap(0, 0, &screen(), 4));
+        assert!(!full.push_swap(0, 0, &screen(), 4));
+        assert_eq!(full.frames().len(), 1);
+        assert!(full.truncated());
+    }
 }

@@ -265,6 +265,7 @@ impl Machine {
                     self.devices.display.swap();
                     self.note_display_swap();
                     self.timeline_instant(super::timeline::SCREEN, "swap");
+                    self.trace_swap();
                 }
             }
             IRQ_CAUSE_ADDR => self.interrupts.acknowledge(value), // W1C acknowledgement.

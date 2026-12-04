@@ -165,8 +165,9 @@ instruction's registers and memory dump, `--verbose` and `--trace` logs) go
 to stderr. Start with `session.hello`,
 then use `os.ready`, `dom.snapshot`, `input.pointer.sequence`,
 `input.key.type`, `input.key.press`, `screen.screenshot`, `screen.cursor`
-(where the hardware cursor is) and `timeline.start` / `timeline.write` (see
-`src/control_stdio.rs`). DOM snapshots cross a dedicated automation MMIO
+(where the hardware cursor is), `screen.next_frame` (run until the guest
+presents another frame, or 5 s pass, as an input does) and `timeline.start` /
+`timeline.write` (see `src/control_stdio.rs`). DOM snapshots cross a dedicated automation MMIO
 bridge; they do not type a command into the OS shell or parse serial markers.
 
 With `--profile` (and `--profile-thread-var`, so it follows threads) a client
@@ -175,10 +176,13 @@ function entry PCs, each a number or `{"pc", "space"}` for one address space,
 and optionally `"all": true`, `"interrupts": false` and a `limit`. From then on
 the log holds every call to a watched entry and its return, every interrupt
 with its cause bits (for a syscall also r1 and r5), the `iret` back, each
-thread switch and each control request. Every event has the instructions
-retired so far and the timer's clock. `trace.read {"since": n}` returns the
-log from event n, `trace.write {"path"}` writes it to a file and `trace.stop`
-ends it. A call is a `call`, or a `mov pc, rX` from any register but LR,
+thread switch, each control request and each `swap`, a frame the guest
+presented. Every event has the instructions retired so far and the timer's
+clock. With `"frames": {"x", "y", "width", "height"}` the trace also keeps that
+part of the screen as each swap showed it (up to 64 pictures), and a swap says
+which picture it kept. `trace.read {"since": n}` returns the log from event n,
+`trace.write {"path"}` writes it to a file (with `"frames": dir`, the pictures
+too, as `frame-<n>.png`) and `trace.stop` ends it. A call is a `call`, or a `mov pc, rX` from any register but LR,
 which is how a function value is called; the profile counts both. See
 `src/machine/trace.rs`.
 
