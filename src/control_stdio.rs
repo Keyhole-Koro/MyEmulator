@@ -23,6 +23,8 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 const COMMAND_BUDGET: u64 = 100_000;
 // memory.read answers at most this many bytes: sixteen 4 KiB pages.
 const MEMORY_READ_MAX: u32 = 64 * 1024;
+// machine.run runs the guest for at most this many milliseconds a request.
+const MACHINE_RUN_MAX_MS: u32 = 2000;
 
 #[derive(Deserialize)]
 struct Request {
@@ -184,6 +186,21 @@ fn memory_read(machine: &Machine, params: &Value) -> Result<Value, MethodError> 
     Ok(json!({"address": address, "length": length, "hex": hex}))
 }
 
+// machine.run: let the guest run for `ms` milliseconds of wall-clock time,
+// 1 to MACHINE_RUN_MAX_MS. The guest runs only while a request is served, so
+// a client driving two machines that talk to each other keeps both running
+// with this while it waits; it answers how many instructions have retired.
+fn machine_run(machine: &mut Machine, params: &Value) -> Result<Value, MethodError> {
+    let ms = u32_param(params, "ms")?;
+    if !(1..=MACHINE_RUN_MAX_MS).contains(&ms) {
+        return Err(("invalid_params", format!("ms must be 1 to {MACHINE_RUN_MAX_MS}"), params.clone()));
+    }
+    machine
+        .run_for(Duration::from_millis(ms.into()))
+        .map_err(|e| ("machine_error", e, Value::Null))?;
+    Ok(json!({"instructions": machine.instructions_retired()}))
+}
+
 fn handle(machine: &mut Machine, request: Request) {
     // The guest runs while a request is served; a trace shows where each began.
     // A memory read runs nothing, so it is no such place.
@@ -193,7 +210,7 @@ fn handle(machine: &mut Machine, request: Request) {
     let result = match request.method.as_str() {
         "session.hello" => Ok(json!({
             "protocol": 2,
-            "capabilities": ["dom.snapshot", "dom.hit_test", "input.pointer.sequence", "input.key.type", "input.key.press", "screen.screenshot", "screen.next_frame", "memory.read", "profile.reset", "profile.write", "trace.start", "trace.stop", "trace.write", "trace.read"]
+            "capabilities": ["dom.snapshot", "dom.hit_test", "input.pointer.sequence", "input.key.type", "input.key.press", "screen.screenshot", "screen.next_frame", "memory.read", "machine.run", "profile.reset", "profile.write", "trace.start", "trace.stop", "trace.write", "trace.read"]
         })),
         "os.ready" => wait_for_dom(machine).and_then(|_| quiesce(machine)).map(|_| json!({"ready": true})),
         "dom.snapshot" => dom_snapshot(machine),
@@ -208,6 +225,7 @@ fn handle(machine: &mut Machine, request: Request) {
         // screen, without a DOM snapshot's work in the guest.
         "screen.next_frame" => settle(machine).map(|()| json!({"frame": machine.swap_count()})),
         "memory.read" => memory_read(machine, &request.params),
+        "machine.run" => machine_run(machine, &request.params),
         "timeline.start" => {
             machine.start_timeline();
             Ok(json!({}))

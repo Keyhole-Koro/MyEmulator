@@ -25,6 +25,18 @@ impl Machine {
         )
     }
 
+    // Runs the guest for `duration` of wall-clock time, or until it halts:
+    // control-stdio's machine.run, for a client that waits on something
+    // outside this machine, such as a machine at the other end of the
+    // network, while the guest keeps going.
+    pub fn run_for(&mut self, duration: Duration) -> Result<(), String> {
+        self.run_loop(DebugOptions::default(), None, Some(Instant::now() + duration))
+    }
+
+    pub fn instructions_retired(&self) -> u64 {
+        self.cpu.instrs_retired
+    }
+
     // Exactly one CPU transition; both frontends use the same IRQ, exception,
     // breakpoint, trace and retirement logic. Device polling belongs outside.
     pub(super) fn step(&mut self, options: DebugOptions) -> Result<StepOutcome, String> {
@@ -211,7 +223,8 @@ impl Machine {
                     }
                     if !wait.is_zero() {
                         let start = Instant::now();
-                        std::thread::sleep(wait);
+                        // With a network, a frame arriving ends the sleep.
+                        let woken = self.devices.net.idle_wait(wait);
                         let instrs = self.cpu.instrs_retired;
                         if let Some(timeline) = self.execution.timeline.as_mut() {
                             timeline.span(super::timeline::GUEST, "idle (WFI)", start, instrs);
@@ -221,6 +234,7 @@ impl Machine {
                             stats.wfi_sleep_ns += ns;
                             stats.wfi_sleeps += 1;
                             stats.wfi_sleep_max_ns = stats.wfi_sleep_max_ns.max(ns);
+                            stats.wfi_net_wakes += u64::from(woken);
                         }
                     }
                 }

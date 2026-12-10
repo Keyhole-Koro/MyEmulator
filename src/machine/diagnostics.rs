@@ -56,6 +56,8 @@ pub struct IoStats {
     pub wfi_sleep_ns: u128,
     pub wfi_sleeps: u64,
     pub wfi_sleep_max_ns: u128,
+    // The sleeps a frame from the network cut short (machine/net.rs).
+    pub wfi_net_wakes: u64,
     // Guest instructions retired between one present and the next. Separates
     // "the guest is computing a lot per frame" from "the guest is waiting":
     // combined with the frame interval it says whether a slow frame is CPU
@@ -176,6 +178,9 @@ impl IoStats {
                 self.wfi_sleep_ns as f64 / self.wfi_sleeps as f64 / 1e6,
                 self.wfi_sleep_max_ns as f64 / 1e6
             );
+            if self.wfi_net_wakes > 0 {
+                eprintln!("    {} of them ended by a network frame", self.wfi_net_wakes);
+            }
         }
         let host_total = self.win_update_ns + self.scanout_ns + self.mouse_read_ns;
         if wall > 0.0 {

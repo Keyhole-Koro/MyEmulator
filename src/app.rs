@@ -1,7 +1,7 @@
 use crate::cli::{parse_args, Args};
 use crate::control_stdio;
 use crate::loader::read_binary_file;
-use crate::machine::{DebugOptions, Machine};
+use crate::machine::{DebugOptions, Machine, NetConfig};
 use std::path::{Path, PathBuf};
 
 const LOAD_ADDRESS: u32 = 0x0000_0000;
@@ -34,7 +34,10 @@ pub fn run() -> Result<(), String> {
     // than falling through to the end-of-run reporting below (that reporting
     // describes a halted machine, which this one never becomes).
     if args.control_stdio {
-        control_stdio::run(&mut machine)?;
+        let served = control_stdio::run(&mut machine);
+        // Printed however the session ended: the counters may explain an error.
+        machine.report_net();
+        served?;
         if let Some(profile_path) = &args.profile_out {
             machine.write_profile(profile_path)?;
         }
@@ -44,8 +47,13 @@ pub fn run() -> Result<(), String> {
         return Ok(());
     }
 
-    execute(&mut machine, &args)?;
-    write_run_outputs(&mut machine, &args)?;
+    // A run that ends in an error skips the reports below, which describe a
+    // finished run, but not the network's: its counters may explain why.
+    let ran = execute(&mut machine, &args).and_then(|()| write_run_outputs(&mut machine, &args));
+    if ran.is_err() {
+        machine.report_net();
+    }
+    ran?;
     print_diagnostics(&machine, &args);
     write_final_state(&machine, &args, log_dir.as_deref())?;
     write_register_report(&machine, &args)?;
@@ -77,6 +85,21 @@ fn build_machine(args: &Args) -> Result<Machine, String> {
     if let Some(disk) = &args.disk_file {
         machine.load_disk(PathBuf::from(disk))?;
         status(args, &format!("Mounted disk image {}", disk));
+    }
+    if let Some(title) = &args.title {
+        machine.set_title(title);
+    }
+    // The parser saw to it that the two come together.
+    if let (Some(bind), Some(peer)) = (args.net_bind, args.net_peer) {
+        machine.enable_net(&NetConfig {
+            bind,
+            peer,
+            mac: args.net_mac,
+            pcap: args.net_pcap.as_ref().map(PathBuf::from),
+        })?;
+        if let Some(description) = machine.net_description() {
+            status(args, &format!("Network: {}", description));
+        }
     }
     Ok(machine)
 }
@@ -124,6 +147,7 @@ fn write_run_outputs(machine: &mut Machine, args: &Args) -> Result<(), String> {
 
 fn print_diagnostics(machine: &Machine, args: &Args) {
     machine.report_io_stats();
+    machine.report_net();
 
     if !args.debug_mode() {
         machine.display_stack();

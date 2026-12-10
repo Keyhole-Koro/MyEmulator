@@ -181,6 +181,9 @@ pub const IRQ_CAUSE_KEYBOARD: u32 = 1 << 7;
 pub const IRQ_CAUSE_ILLEGAL_INSTRUCTION: u32 = 1 << 8;
 /// The host posted a request on the automation bridge (AUTOMATION_RX).
 pub const IRQ_CAUSE_AUTOMATION: u32 = 1 << 9;
+/// A frame entered MyNet's RX FIFO. Every frame raises it, so one that
+/// arrives after the guest acknowledged the cause raises it again.
+pub const IRQ_CAUSE_NET: u32 = 1 << 10;
 
 // CHK stops the program when its register is not below the limit: r1 gets
 // TRAP_CODE_INDEX and r2 the address of the CHK, then it acts as HALT (a
@@ -205,6 +208,27 @@ pub const AUTOMATION_TX_ADDR: u32 = IO_BASE + 0x128; // W: response byte
 pub const AUTOMATION_DONE_ADDR: u32 = IO_BASE + 0x12C; // W nonzero: response complete
 pub const AUTOMATION_STATUS_REQUEST: u32 = 1;
 pub const AUTOMATION_STATUS_DONE: u32 = 2;
+
+// MyNet, a point-to-point virtual Ethernet NIC (machine/net.rs). Write ADDR
+// and LEN, then CMD: every command completes inside the CMD write, so there
+// is no busy state. ADDR is a physical RAM address, as for the SSD.
+pub const NET_CMD_ADDR: u32 = IO_BASE + 0x130; // W: NET_CMD_*; reads 0
+pub const NET_STATUS_ADDR: u32 = IO_BASE + 0x134; // R: NET_STATUS_*; W: 1s clear the sticky bits
+pub const NET_ADDR_ADDR: u32 = IO_BASE + 0x138; // R/W: RAM address for the next command
+pub const NET_LEN_ADDR: u32 = IO_BASE + 0x13C; // W: TX length or RX capacity; R: head frame length
+pub const NET_CMD_TX: u32 = 1; // send LEN bytes at ADDR as one frame
+pub const NET_CMD_RX: u32 = 2; // copy the head frame to ADDR (LEN bytes of room) and pop it
+pub const NET_CMD_MAC: u32 = 3; // write the 6 bytes of the MAC address to ADDR
+pub const NET_STATUS_LINK_UP: u32 = 1 << 0; // a backend is configured
+pub const NET_STATUS_RX_READY: u32 = 1 << 1; // the RX FIFO is not empty
+pub const NET_STATUS_RX_OVERRUN: u32 = 1 << 2; // sticky: a frame was dropped, the FIFO was full
+pub const NET_STATUS_ERROR: u32 = 1 << 3; // sticky: a command failed, a send the host refused included
+// Frames are Ethernet II from the destination MAC to the end of the payload,
+// no preamble or FCS. A sent frame holds at least the 14-byte header; a
+// received one is passed on whatever its length, for the guest to judge.
+pub const NET_MIN_FRAME: usize = 14;
+pub const NET_MAX_FRAME: usize = 1518;
+pub const NET_RX_FIFO_DEPTH: usize = 32;
 
 // Status register bits
 pub const SR_IE: u32 = 1 << 0; // 0b0000_0001

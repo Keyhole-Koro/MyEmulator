@@ -1,7 +1,7 @@
 //! Guest-visible devices grouped independently from host presentation.
 use super::{
-    display::DisplayDevice, keyboard::KeyboardDevice, mouse::MouseDevice, serial::SerialDevice,
-    ssd::SsdDevice, timer::TimerDevice,
+    display::DisplayDevice, keyboard::KeyboardDevice, mouse::MouseDevice, net::NetDevice,
+    serial::SerialDevice, ssd::SsdDevice, timer::TimerDevice,
 };
 
 pub(super) struct Devices {
@@ -11,6 +11,7 @@ pub(super) struct Devices {
     pub keyboard: KeyboardDevice,
     pub timer: TimerDevice,
     pub ssd: SsdDevice,
+    pub net: NetDevice,
 }
 
 impl Devices {
@@ -22,6 +23,7 @@ impl Devices {
             keyboard: KeyboardDevice::new(),
             timer: TimerDevice::new(),
             ssd: SsdDevice::disabled(),
+            net: NetDevice::disabled(),
         }
     }
 }

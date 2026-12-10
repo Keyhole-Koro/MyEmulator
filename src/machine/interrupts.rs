@@ -119,10 +119,11 @@ impl Machine {
         }
     }
 
-    // Poll the interrupt sources: drain serial input, advance the timer, and
-    // complete any in-flight SSD transfer. Sets cause bits and pending_irq but
-    // does not vector; try_dispatch_irq does that on the next instruction
-    // boundary. Called on batch boundaries and while idle in WFI.
+    // Poll the interrupt sources: drain serial input, advance the timer,
+    // complete any in-flight SSD transfer and take the frames waiting on the
+    // network socket. Sets cause bits and pending_irq but does not vector;
+    // try_dispatch_irq does that on the next instruction boundary. Called on
+    // batch boundaries and while idle in WFI.
     pub(super) fn poll_devices(&mut self) {
         self.poll_serial_input();
 
@@ -135,6 +136,7 @@ impl Machine {
         }
 
         self.service_ssd();
+        self.service_net();
     }
 
     // When an interrupt is pending and enabled, saves PC/SR and vectors to the
@@ -423,8 +425,8 @@ mod tests {
 // The timeline's name for an interrupt: its device, or the first of several.
 fn irq_name(cause: u32) -> &'static str {
     use crate::constants::{
-        IRQ_CAUSE_AUTOMATION, IRQ_CAUSE_KEYBOARD, IRQ_CAUSE_MOUSE, IRQ_CAUSE_SERIAL, IRQ_CAUSE_SSD,
-        IRQ_CAUSE_TIMER,
+        IRQ_CAUSE_AUTOMATION, IRQ_CAUSE_KEYBOARD, IRQ_CAUSE_MOUSE, IRQ_CAUSE_NET, IRQ_CAUSE_SERIAL,
+        IRQ_CAUSE_SSD, IRQ_CAUSE_TIMER,
     };
     if cause & IRQ_CAUSE_MOUSE != 0 {
         "irq mouse"
@@ -436,6 +438,8 @@ fn irq_name(cause: u32) -> &'static str {
         "irq disk"
     } else if cause & IRQ_CAUSE_SERIAL != 0 {
         "irq serial"
+    } else if cause & IRQ_CAUSE_NET != 0 {
+        "irq net"
     } else if cause & IRQ_CAUSE_AUTOMATION != 0 {
         "irq automation"
     } else {

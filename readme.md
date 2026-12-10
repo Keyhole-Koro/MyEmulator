@@ -170,6 +170,11 @@ presents another frame, or 5 s pass, as an input does) and `timeline.start` /
 `timeline.write` (see `src/control_stdio.rs`). DOM snapshots cross a dedicated automation MMIO
 bridge; they do not type a command into the OS shell or parse serial markers.
 
+`machine.run {"ms"}` runs the guest for 1 to 2000 ms of wall-clock time and
+answers `{"instructions"}`, the count retired so far. The guest runs only
+while a request is served, so a client that drives two networked machines
+keeps both running with it while it waits.
+
 `memory.read {"address", "length"}` returns `length` bytes (1 to 65536) of
 physical RAM from `address` as `"hex"`. The guest does not run for it and
 nothing changes: no MMU walk, no accessed or dirty bit, no device register,
@@ -193,6 +198,32 @@ which picture it kept. `trace.read {"since": n}` returns the log from event n,
 too, as `frame-<n>.png`) and `trace.stop` ends it. A call is a `call`, or a `mov pc, rX` from any register but LR,
 which is how a function value is called; the profile counts both. See
 `src/machine/trace.rs`.
+
+### Network (MyNet)
+
+Two machines on one host can share an Ethernet link: each NIC sends a frame as
+one UDP datagram to its peer, and takes frames only from that peer
+(`src/machine/net.rs`; the registers and their rules are in
+[the execution contracts](docs/execution-contracts.md#mynet)).
+
+```bash
+myemu -i build/firmware_linked.mbin --disk a.img --title "MyComputer A" \
+  --net-udp-bind 127.0.0.1:9001 --net-udp-peer 127.0.0.1:9002 \
+  --net-mac 02:00:00:00:00:01 --net-pcap a.pcap
+```
+
+`--net-udp-bind` and `--net-udp-peer` take an IP literal and a port, and come
+together. The peer must name one host and a port: port 0 and an unspecified,
+broadcast or multicast address are refused. Without the two flags the device
+is disabled: its four registers read as a card whose link is down, and nothing
+else about the machine changes. `--net-mac` defaults to `02:00:00:00:HH:LL`, the bind port,
+so two machines bound to the same port number (on two hosts, or on two
+loopback addresses) need `--net-mac`; a multicast or all-zero address is
+refused. MyOS calls itself 10.0.0.N, where N is the MAC's last byte, so two
+MyOS machines need MACs whose last bytes differ and are neither 00 nor ff.
+`--net-pcap` captures every frame sent and received (`tcpdump -r a.pcap`). At
+exit the device's counters go to stderr, also when the run ends in an error.
+`--title` names the window, so two machines side by side can be told apart.
 
 ### Debugging preemption
 

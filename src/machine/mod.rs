@@ -16,6 +16,7 @@ mod keyboard;
 mod memory_bus;
 pub mod mmu;
 mod mouse;
+mod net;
 mod png;
 mod profiler;
 mod ram;
@@ -39,6 +40,7 @@ use guest_memory::GuestMemory;
 use interrupt_controller::InterruptController;
 use profiler::Profiler;
 use ssd::SsdDevice;
+pub use net::NetConfig;
 pub use trace::{FrameRect, TraceOptions};
 
 #[derive(Clone, Copy, Default)]

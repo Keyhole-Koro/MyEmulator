@@ -1,4 +1,5 @@
 use std::env;
+use std::net::{IpAddr, SocketAddr};
 
 #[derive(Default)]
 pub struct Args {
@@ -33,6 +34,16 @@ pub struct Args {
     // Save the displayed frame here when the run ends (after --step, a halt,
     // or the window closing). PNG or PPM by extension.
     pub screenshot: Option<String>,
+    // The window's title, so two machines side by side can be told apart.
+    pub title: Option<String>,
+    // MyNet's UDP backend (machine/net.rs): this machine's socket and the
+    // one it sends to and accepts from. Both or neither.
+    pub net_bind: Option<SocketAddr>,
+    pub net_peer: Option<SocketAddr>,
+    // The NIC's address; without it, 02:00:00:00 and the bind port.
+    pub net_mac: Option<[u8; 6]>,
+    // Write every frame sent and received to this pcap file.
+    pub net_pcap: Option<String>,
 }
 
 impl Args {
@@ -58,6 +69,73 @@ fn parse_number<T: TryFrom<u64>>(raw: &str, option_name: &str) -> Result<T, Stri
     parsed
         .and_then(|value| T::try_from(value).ok())
         .ok_or_else(|| format!("{option_name} expects a valid u{bits} value, got '{raw}'"))
+}
+
+/// Reads an `ip:port` address such as `127.0.0.1:9001` or `[::1]:9001`.
+fn parse_socket_address(raw: &str, option_name: &str) -> Result<SocketAddr, String> {
+    raw.parse().map_err(|_| {
+        format!("{option_name} expects an ip:port address like 127.0.0.1:9001, got '{raw}'")
+    })
+}
+
+/// Reads a MAC address written `02:00:00:00:00:01`. A multicast address,
+/// broadcast among them, names no one machine, and all zeros is what a
+/// machine without a network reads, so neither can be a NIC's.
+fn parse_mac(raw: &str) -> Result<[u8; 6], String> {
+    let parts: Vec<&str> = raw.split(':').collect();
+    let mut mac = [0u8; 6];
+    let well_formed = parts.len() == 6
+        && parts.iter().zip(mac.iter_mut()).all(|(part, byte)| {
+            part.len() == 2
+                && part.bytes().all(|digit| digit.is_ascii_hexdigit())
+                && u8::from_str_radix(part, 16).map(|value| *byte = value).is_ok()
+        });
+    if !well_formed {
+        return Err(format!(
+            "--net-mac expects six hex bytes like 02:00:00:00:00:01, got '{raw}'"
+        ));
+    }
+    if mac[0] & 1 != 0 || mac == [0; 6] {
+        return Err(format!(
+            "--net-mac must be a unicast address other than all zeros, got '{raw}'"
+        ));
+    }
+    Ok(mac)
+}
+
+/// The network flags make sense only together: a socket needs a peer to send
+/// to, and a MAC or a capture without a socket would never be used.
+fn check_network(args: &Args) -> Result<(), String> {
+    match (args.net_bind, args.net_peer) {
+        (Some(bind), Some(peer)) => {
+            if bind.is_ipv4() != peer.is_ipv4() {
+                return Err(
+                    "--net-udp-bind and --net-udp-peer must both be IPv4 or both IPv6".to_string(),
+                );
+            }
+            // Datagrams never come from such an address, so none would be let
+            // in. A broadcast or multicast address names a group, not one
+            // host, and the host refuses a send to the broadcast address. A
+            // peer that is the bind address itself is a loopback plug: the
+            // guest hears its own frames.
+            let group = match peer.ip() {
+                IpAddr::V4(ip) => ip.is_broadcast() || ip.is_multicast(),
+                IpAddr::V6(ip) => ip.is_multicast(),
+            };
+            if peer.port() == 0 || peer.ip().is_unspecified() || group {
+                return Err(format!(
+                    "--net-udp-peer must name a host and a port, got '{peer}'"
+                ));
+            }
+            Ok(())
+        }
+        (Some(_), None) => Err("--net-udp-bind needs --net-udp-peer as well".to_string()),
+        (None, Some(_)) => Err("--net-udp-peer needs --net-udp-bind as well".to_string()),
+        (None, None) if args.net_mac.is_some() || args.net_pcap.is_some() => Err(
+            "--net-mac and --net-pcap need --net-udp-bind and --net-udp-peer".to_string(),
+        ),
+        (None, None) => Ok(()),
+    }
 }
 
 fn parse_register_name(raw: &str) -> Result<usize, String> {
@@ -154,6 +232,24 @@ fn parse_arg_list(mut argv: impl Iterator<Item = String>) -> Result<Args, String
                 let raw = next_value(&mut argv, "--timer-interval", "a microsecond count")?;
                 args.timer_interval = Some(parse_number(&raw, "--timer-interval")?);
             }
+            "--title" => {
+                args.title = Some(next_value(&mut argv, "--title", "a window title")?);
+            }
+            "--net-udp-bind" => {
+                let raw = next_value(&mut argv, "--net-udp-bind", "a local ip:port")?;
+                args.net_bind = Some(parse_socket_address(&raw, "--net-udp-bind")?);
+            }
+            "--net-udp-peer" => {
+                let raw = next_value(&mut argv, "--net-udp-peer", "the peer's ip:port")?;
+                args.net_peer = Some(parse_socket_address(&raw, "--net-udp-peer")?);
+            }
+            "--net-mac" => {
+                let raw = next_value(&mut argv, "--net-mac", "a MAC address like 02:00:00:00:00:01")?;
+                args.net_mac = Some(parse_mac(&raw)?);
+            }
+            "--net-pcap" => {
+                args.net_pcap = Some(next_value(&mut argv, "--net-pcap", "an output pcap path")?);
+            }
             _ => {
                 return Err(format!("Unknown option: {}", arg));
             }
@@ -163,13 +259,14 @@ fn parse_arg_list(mut argv: impl Iterator<Item = String>) -> Result<Args, String
     if args.input_file.is_empty() {
         return Err("Usage: myemulator -i <binary_file> [-o <output_file>]".to_string());
     }
+    check_network(&args)?;
 
     Ok(args)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_arg_list, parse_register_name, Args};
+    use super::{parse_arg_list, parse_mac, parse_register_name, Args};
 
     fn parse(args: &[&str]) -> Result<Args, String> {
         parse_arg_list(args.iter().map(|arg| arg.to_string()))
@@ -219,6 +316,14 @@ mod tests {
                 "--timer-interval",
                 "--timer-interval requires a microsecond count",
             ),
+            ("--title", "--title requires a window title"),
+            ("--net-udp-bind", "--net-udp-bind requires a local ip:port"),
+            ("--net-udp-peer", "--net-udp-peer requires the peer's ip:port"),
+            (
+                "--net-mac",
+                "--net-mac requires a MAC address like 02:00:00:00:00:01",
+            ),
+            ("--net-pcap", "--net-pcap requires an output pcap path"),
         ] {
             assert_eq!(rejection(&["-i", "a.mbin", flag]), message);
         }
@@ -298,6 +403,125 @@ mod tests {
         assert_eq!(rejection(&["-i", ""]), usage);
         assert_eq!(rejection(&["-o", "out.txt"]), usage);
         assert_eq!(rejection(&["--bogus", "-i"]), "Unknown option: --bogus");
+    }
+
+    #[test]
+    fn network_flags_parse_and_come_as_a_pair() {
+        let args = parse(&[
+            "-i",
+            "a.mbin",
+            "--net-udp-bind",
+            "127.0.0.1:9001",
+            "--net-udp-peer",
+            "127.0.0.1:9002",
+            "--net-mac",
+            "02:00:00:00:0A:fe",
+            "--net-pcap",
+            "a.pcap",
+            "--title",
+            "MyComputer A 10.0.0.1",
+        ])
+        .unwrap();
+        assert_eq!(args.net_bind, Some("127.0.0.1:9001".parse().unwrap()));
+        assert_eq!(args.net_peer, Some("127.0.0.1:9002".parse().unwrap()));
+        assert_eq!(args.net_mac, Some([2, 0, 0, 0, 0x0a, 0xfe]));
+        assert_eq!(args.net_pcap.as_deref(), Some("a.pcap"));
+        assert_eq!(args.title.as_deref(), Some("MyComputer A 10.0.0.1"));
+        let v6 = parse(&["-i", "a", "--net-udp-bind", "[::1]:0", "--net-udp-peer", "[::1]:9"]);
+        assert_eq!(v6.unwrap().net_peer, Some("[::1]:9".parse().unwrap()));
+        // A peer that is the bind address itself: a loopback plug.
+        let plug = parse(&["-i", "a", "--net-udp-bind", "127.0.0.1:9001", "--net-udp-peer", "127.0.0.1:9001"]);
+        assert_eq!(plug.unwrap().net_peer, Some("127.0.0.1:9001".parse().unwrap()));
+        // Without any network flag the network stays off.
+        let off = parse(&["-i", "a.mbin"]).unwrap();
+        assert!(off.net_bind.is_none() && off.net_peer.is_none() && off.title.is_none());
+
+        let bind = ["-i", "a", "--net-udp-bind", "127.0.0.1:9001"];
+        let peer = ["-i", "a", "--net-udp-peer", "127.0.0.1:9002"];
+        assert_eq!(rejection(&bind), "--net-udp-bind needs --net-udp-peer as well");
+        assert_eq!(rejection(&peer), "--net-udp-peer needs --net-udp-bind as well");
+        for extra in [&["--net-mac", "02:00:00:00:00:01"][..], &["--net-pcap", "a.pcap"]] {
+            let args: Vec<&str> = ["-i", "a"].iter().chain(extra).copied().collect();
+            assert_eq!(
+                rejection(&args),
+                "--net-mac and --net-pcap need --net-udp-bind and --net-udp-peer"
+            );
+        }
+        for (bind, peer, message) in [
+            (
+                "127.0.0.1:9001",
+                "[::1]:9002",
+                "--net-udp-bind and --net-udp-peer must both be IPv4 or both IPv6",
+            ),
+            (
+                "127.0.0.1:9001",
+                "127.0.0.1:0",
+                "--net-udp-peer must name a host and a port, got '127.0.0.1:0'",
+            ),
+            (
+                "0.0.0.0:9001",
+                "0.0.0.0:9002",
+                "--net-udp-peer must name a host and a port, got '0.0.0.0:9002'",
+            ),
+            (
+                "127.0.0.1:9001",
+                "255.255.255.255:9002",
+                "--net-udp-peer must name a host and a port, got '255.255.255.255:9002'",
+            ),
+            (
+                "127.0.0.1:9001",
+                "224.0.0.1:9002",
+                "--net-udp-peer must name a host and a port, got '224.0.0.1:9002'",
+            ),
+            (
+                "[::1]:9001",
+                "[ff02::1]:9002",
+                "--net-udp-peer must name a host and a port, got '[ff02::1]:9002'",
+            ),
+            (
+                "localhost:9001",
+                "127.0.0.1:9002",
+                "--net-udp-bind expects an ip:port address like 127.0.0.1:9001, got 'localhost:9001'",
+            ),
+            (
+                "127.0.0.1:9001",
+                "127.0.0.1",
+                "--net-udp-peer expects an ip:port address like 127.0.0.1:9001, got '127.0.0.1'",
+            ),
+        ] {
+            let args = ["-i", "a", "--net-udp-bind", bind, "--net-udp-peer", peer];
+            assert_eq!(rejection(&args), message);
+        }
+    }
+
+    #[test]
+    fn a_mac_is_six_hex_bytes_naming_one_machine() {
+        assert_eq!(parse_mac("02:00:00:00:00:01"), Ok([2, 0, 0, 0, 0, 1]));
+        assert_eq!(parse_mac("AA:bb:cc:DD:ee:F0"), Ok([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xf0]));
+        for malformed in [
+            "",
+            "02:00:00:00:00",
+            "02:00:00:00:00:01:02",
+            "2:00:00:00:00:01",
+            "02:00:00:00:00:+1",
+            "02-00-00-00-00-01",
+            "02:00:00:00:00:0g",
+        ] {
+            assert_eq!(
+                parse_mac(malformed),
+                Err(format!(
+                    "--net-mac expects six hex bytes like 02:00:00:00:00:01, got '{malformed}'"
+                ))
+            );
+        }
+        for not_one_machine in ["01:00:5e:00:00:01", "ff:ff:ff:ff:ff:ff", "00:00:00:00:00:00"] {
+            assert_eq!(
+                parse_mac(not_one_machine),
+                Err(format!(
+                    "--net-mac must be a unicast address other than all zeros, got '{not_one_machine}'"
+                ))
+            );
+        }
     }
 
     #[test]

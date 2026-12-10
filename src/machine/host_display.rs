@@ -174,6 +174,14 @@ impl Machine {
         true
     }
 
+    // Names the window (--title), so machines side by side can be told
+    // apart. Nothing to name when headless.
+    pub fn set_title(&mut self, title: &str) {
+        if let Some(window) = self.host.window.as_mut() {
+            window.set_title(title);
+        }
+    }
+
     // Pump the host window's event queue and sample the pointer, rate-limited
     // to MOUSE_POLL_MS. Every observed change lands in the device's event FIFO
     // and raises the mouse IRQ, so a press+release that both happen inside one

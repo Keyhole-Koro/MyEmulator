@@ -5,7 +5,7 @@
 `Machine` is a facade that connects five independently named state domains:
 `cpu::Cpu` (architectural registers/execution state), `GuestMemory` (RAM, ROM,
 MMIO backing registers and MMU), `Devices` (guest-visible display, serial,
-keyboard, mouse, timer and SSD), `InterruptController` (causes, pending work
+keyboard, mouse, timer, SSD and the MyNet NIC), `InterruptController` (causes, pending work
 and IRQ diagnostics), and `ExecutionState` (host-only tracing, profiling and
 service cadence). `DisplayDevice` owns guest-visible framebuffers and cursor
 state; `HostDisplay` owns the window, host input queue and presentation timing.
@@ -87,6 +87,76 @@ while idle report ERROR immediately without scheduling a completion IRQ.
 Host file I/O occurs synchronously at the next device service point.
 Oversized existing disk images are rejected, never truncated to capacity.
 
+## MyNet
+
+MyNet is a point-to-point virtual Ethernet NIC (`src/machine/net.rs`). Each
+frame, from the destination MAC to the end of the payload (no preamble, no
+FCS), is the payload of one host UDP datagram sent to the one configured peer.
+Without `--net-udp-bind` and `--net-udp-peer` the device is disabled. Nothing
+else about the machine changes; the four registers below read as follows:
+LINK_UP is 0, the RX FIFO stays empty, TX and RX fail with ERROR, and MAC
+writes six zero bytes.
+
+| Address | Register | Access |
+| --- | --- | --- |
+| `0x24000130` | `NET_CMD`: 1 = TX, 2 = RX, 3 = MAC, anything else sets ERROR; reads 0 | write word |
+| `0x24000134` | `NET_STATUS`: bit0 LINK_UP, bit1 RX_READY, bit2 RX_OVERRUN (sticky), bit3 ERROR (sticky); writing 1s clears bits 2 and 3, writes to bits 0 and 1 do nothing | read / W1C word |
+| `0x24000138` | `NET_ADDR`: the physical RAM address for the next command | read/write word |
+| `0x2400013C` | `NET_LEN`: write the TX length or the RX buffer's capacity; read the length of the frame at the head of the RX FIFO, 0 when it is empty | read/write word |
+
+Every command completes inside its `NET_CMD` write, so there is no busy state.
+A command that fails sets ERROR and changes nothing else: no frame is sent or
+popped and no RAM is written.
+
+- TX sends the `NET_LEN` bytes at `NET_ADDR` as one datagram. The link must be
+  up, `14 <= LEN <= 1518` and the range inside RAM; a send the host refuses or
+  cuts short also sets ERROR. A sent frame raises no interrupt.
+- RX copies the frame at the head of the FIFO to `NET_ADDR` and pops it. The
+  FIFO must not be empty, the frame must fit in `LEN` bytes and all `LEN` bytes
+  at `NET_ADDR` must be RAM; otherwise the frame stays at the head. A guest
+  drops a frame by copying it to a scratch buffer; MyOS instead leaves frames
+  in the FIFO while its ring is full, so a full FIFO drops the newest.
+- MAC writes the six bytes of the MAC address to `NET_ADDR`.
+
+DMA uses physical RAM addresses only, as the SSD does: never VRAM or MMIO,
+never through the MMU, and a range that overflows is refused. RX_OVERRUN and
+ERROR stay set until the guest writes them back; a later successful command
+does not clear them. The registers are words only: byte accesses fault.
+
+Every frame that enters the RX FIFO raises `IRQ_CAUSE_NET` (bit 10), whether or
+not the FIFO was empty. A handler that acknowledges the cause and then drains
+until RX_READY clears therefore loses no frame, since one that arrives after
+the acknowledgement raises the cause again; nothing re-raises it for frames
+already queued.
+
+The host side is a nonblocking `UdpSocket` with no thread of its own. At each
+device service point (every 1000 instructions, and each wakeup while idle) the
+device takes up to 32 datagrams. Datagrams from any address but the peer, of 0
+bytes or of more than 1518 bytes are dropped and counted; frames shorter than
+14 bytes are queued for the guest to judge. The FIFO holds 32 frames, and a
+frame that arrives while it is full is dropped and sets RX_OVERRUN. While the
+CPU waits in WFI the run loop sleeps on the socket as well as on the timer
+(`poll(2)`), so a tickless guest wakes for a frame at once; the part of a wait
+under 1 ms is slept plainly, so a frame waits at most that long.
+
+The peer must name one host and a port: port 0 and an unspecified, broadcast
+or multicast address are refused at startup, since no datagram comes from
+one. A peer equal to the bind address is a loopback plug: the guest hears its
+own frames.
+
+`--net-mac` sets the address; without it the device uses `02:00:00:00:HH:LL`,
+where `HHLL` is the bind port. Two machines bound to the same port number (on
+two hosts, or on two loopback addresses) would share that address, so they
+need `--net-mac`. MyOS calls itself 10.0.0.N, where N is the last byte of the
+MAC, so two MyOS machines need MACs whose last bytes differ and are neither
+00 nor ff (MyOS takes no address from those). At exit, when the network is
+enabled, the device's counters go to stderr, also when the run ends in an
+error: frames and bytes each way, drops by reason, refused commands and socket
+errors (in control-stdio mode, once stdin closes).
+`--net-pcap` writes every frame sent and every frame queued to a classic pcap
+file (LINKTYPE_ETHERNET, the host's wall clock to the microsecond), each record
+as it happens, so `tcpdump -r` reads it while the machine runs.
+
 ## Timer
 
 The timer ticks every `--timer-interval` microseconds (1000 by default) of
@@ -135,6 +205,9 @@ MyOS using these registers requires an emulator implementing this interface.
 
 `cargo test --locked` covers SR destination checks, cold/warm TLB permissions,
 fault repair/retry, syscall return PC, atomic stack frames, cross-page accesses,
-MMIO widths, DMA validation/latching, short execution budgets and IRQ debugging.
+MMIO widths, DMA validation/latching, short execution budgets and IRQ debugging,
+and MyNet: its registers, FIFO, drops, capture, a guest woken from WFI by a
+frame, two devices trading frames, and two `myemu` processes doing the same
+over `--control-stdio` (`tests/net_two_machines.rs`).
 The workspace QA suites additionally exercise MMU, scheduling, processes,
 serial/input and graphics from guest MyLang programs.
